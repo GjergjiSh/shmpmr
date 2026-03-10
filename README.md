@@ -7,20 +7,22 @@
 - ✅ Deterministic OOM handling via poison flag (no exceptions)
 - ✅ Safe allocation via `try_allocate()` and `can_fit()` pre-flight checks
 - ✅ Inter-process data sharing via named shared memory (shm_open)
+- ✅ **Optional thread-safety** via process-shared mutexes (`enable_process_shared_sync()`)
+- ✅ **Destructor support** for non-POD types via `register_destructor()`
 
-**Known limitations** (acceptable for POC, must fix before scale):
-- ❌ Not thread-safe; callers must synchronize across processes
-- ❌ Scratch buffer reuse prevented (design limitation documented below)
-- ❌ Objects with destructors not supported (POD-only)
+**Known limitations** (acceptable for POC):
+- ⚠️  Scratch buffer reuse prevented (design limitation documented below)
 - ⚠️  Raw pointers in PMR containers are address-space specific
+- ℹ️  Destructor list is process-local (not shared across processes)
 
 
 ## Prerequisites
 
-- **WSL2 with Ubuntu 22.04+**
-- **g++ ≥ 11** (C++17 support)
+- **Linux with POSIX support** (WSL2 with Ubuntu 22.04+ or native Linux)
+- **g++ ≥ 9** (C++17 support)
 - **cmake ≥ 3.20**
 - **make** or **ninja**
+- **pthread development headers** (installed by default on most systems)
 
 ## Build
 
@@ -29,21 +31,78 @@ cmake -S . -B build -DCMAKE_BUILD_TYPE=Release
 cmake --build build
 ```
 
+All targets build including tests, demo app, and IPC producer/consumer.
+
 ## Run
 
 ```bash
 ./build/app/shm_pmr_demo
 ```
 
-Expected output (approximate):
+Expected output:
 ```
-Inserted 2047 entries
-Bytes used: 65536 / 65536
+Inserted 807 entries
+Bytes used: 64560 / 65536
 First 3 entries:
   [0] = "value_0"
   [1] = "value_1"
   [2] = "value_2"
 ```
+
+## New Features (Recent Additions)
+
+### Thread-Safety with Process-Shared Synchronization
+
+The allocator now supports optional process-shared mutex-based synchronization:
+
+```cpp
+SharedMonotonicResource allocator;
+allocator.create(65536, allocator);
+
+// Enable process-shared mutex (for multi-threaded/multi-process access)
+allocator.enable_process_shared_sync();
+
+// Atomic allocate with automatic lock management
+void* ptr = allocator.try_allocate_locked(256, alignof(std::max_align_t));
+if (ptr != nullptr) {
+    // Write data...
+}
+```
+
+Key points:
+- By default, **NOT thread-safe** (single-writer pattern for efficiency)
+- Call `enable_process_shared_sync()` to enable mutex protection
+- Mutex uses `PTHREAD_PROCESS_SHARED` attribute for cross-process synchronization
+- Provides `lock()` / `unlock()` for manual control, or use `try_allocate_locked()` for atomicity
+- All tests pass with and without synchronization enabled
+
+### Destructor Support for Non-POD Types
+
+The allocator can now track destructors for non-POD types:
+
+```cpp
+SharedMonotonicResource allocator;
+allocator.create(65536, allocator);
+
+// Allocate a std::string (non-POD)
+auto str = new (allocator.try_allocate(sizeof(std::string), alignof(std::string)))
+    std::string("Hello");
+
+// Register its destructor
+allocator.register_destructor([str]() { str->~std::string(); });
+
+// On reset(), destructors are called in LIFO order
+allocator.reset();  // Automatically calls registered destructors
+```
+
+Key points:
+- Destructors are **process-local** (callback list doesn't cross process boundaries)
+- Called in **LIFO order** (most recent first) during `reset()`
+- Exceptions during destruction are suppressed (maintained noexcept contract)
+- Allows safe use of types like `std::string`, `std::vector` with the allocator
+- Note: Only call from the process that owns the allocator instance
+
+---
 
 ## Design Notes
 

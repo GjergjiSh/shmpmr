@@ -116,10 +116,108 @@ bool SharedMonotonicResource::can_fit(std::size_t bytes,
 }
 
 void SharedMonotonicResource::reset() noexcept {
+    // Lock if synchronization is enabled
+    if (synchronized_) {
+        pthread_mutex_lock(&mutex_);
+    }
+    
+    // Call destructors in LIFO order (most recent first)
+    while (!destructors_.empty()) {
+        try {
+            destructors_.back()();
+        } catch (...) {
+            // Suppress any exceptions during destruction in noexcept context
+        }
+        destructors_.pop_back();
+    }
+    
     used_     = 0;
     poisoned_ = false;
     scratch_used_ = false;  // Allow scratch buffer to be used again after reset
+    
+    if (synchronized_) {
+        pthread_mutex_unlock(&mutex_);
+    }
     // Don't munmap or deallocate; just rewind the pointer
+}
+
+bool SharedMonotonicResource::enable_process_shared_sync() noexcept {
+    if (synchronized_) {
+        return false;  // Already enabled
+    }
+
+    pthread_mutexattr_t attr;
+    if (pthread_mutexattr_init(&attr) != 0) {
+        return false;
+    }
+
+    // Set the mutex to be shared across processes
+    if (pthread_mutexattr_setpshared(&attr, PTHREAD_PROCESS_SHARED) != 0) {
+        pthread_mutexattr_destroy(&attr);
+        return false;
+    }
+
+    // Create a new mutex with process-shared attribute
+    if (pthread_mutex_init(&mutex_, &attr) != 0) {
+        pthread_mutexattr_destroy(&attr);
+        return false;
+    }
+
+    pthread_mutexattr_destroy(&attr);
+    synchronized_ = true;
+    return true;
+}
+
+bool SharedMonotonicResource::lock() noexcept {
+    if (!synchronized_) {
+        return true;  // No-op if synchronization not enabled
+    }
+
+    int ret = pthread_mutex_lock(&mutex_);
+    return ret == 0;
+}
+
+bool SharedMonotonicResource::unlock() noexcept {
+    if (!synchronized_) {
+        return true;  // No-op if synchronization not enabled
+    }
+
+    int ret = pthread_mutex_unlock(&mutex_);
+    return ret == 0;
+}
+
+bool SharedMonotonicResource::register_destructor(DestructorCallback callback) noexcept {
+    try {
+        destructors_.push_back(callback);
+        return true;
+    } catch (...) {
+        return false;  // Failed to register destructor
+    }
+}
+
+std::size_t SharedMonotonicResource::pending_destructors() const noexcept {
+    return destructors_.size();
+}
+
+void* SharedMonotonicResource::try_allocate_locked(std::size_t bytes,
+                                                    std::size_t alignment) noexcept {
+    if (!synchronized_) {
+        // If no synchronization, just do a regular try_allocate
+        return try_allocate(bytes, alignment);
+    }
+
+    if (!lock()) {
+        return nullptr;  // Failed to acquire lock
+    }
+
+    // Check and allocate atomically under lock
+    void* result = nullptr;
+    if (can_fit(bytes, alignment)) {
+        result = try_allocate(bytes, alignment);
+    }
+
+    unlock();
+    return result;
 }
 
 void* SharedMonotonicResource::do_allocate(std::size_t bytes,
