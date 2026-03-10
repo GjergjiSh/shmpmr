@@ -68,3 +68,4 @@ temp/
 deps/
 vendor/
 include/
+.cache
