@@ -1,0 +1,70 @@
+# Build directories
+build/
+cmake-build-debug/
+cmake-build-release/
+out/
+dist/
+
+# CMake generated files
+CMakeCache.txt
+CMakeFiles/
+cmake_install.cmake
+Makefile
+*.cmake
+compile_commands.json
+.cmake_clean
+
+# Object and library files
+*.o
+*.obj
+*.a
+*.lib
+*.so
+*.so.*
+*.dylib
+*.dll
+
+# Executables
+*.exe
+*.out
+*.app
+shm_pmr_demo
+
+# Compiled binaries and archives
+libshm_pmr.a
+libshm_pmr.so
+*.bin
+
+# Dependency and compiler files
+*.d
+*.su
+compiler_depend.*
+
+# IDE and Editor files
+.vscode/
+.idea/
+*.swp
+*.swo
+*~
+.DS_Store
+.vs/
+.vscode_settings
+*.vcxproj
+*.vcxproj.filters
+*.sln
+
+# OS-specific
+Thumbs.db
+.DS_Store
+.Trash-*
+
+# Temporary files
+*.tmp
+tmp/
+temp/
+*.log
+
+# Dependencies
+deps/
+vendor/
+include/
