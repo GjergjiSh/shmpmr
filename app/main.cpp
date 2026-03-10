@@ -3,11 +3,6 @@
 #include <iostream>
 #include <cassert>
 
-#include "SharedMonotonicResource.hpp"
-#include "pmr_types.hpp"
-#include <iostream>
-#include <cassert>
-
 /**
  * Safe insertion template: checks if allocation would fit before attempting.
  * Validates that we have sufficient space for:
@@ -56,15 +51,29 @@ int main() noexcept {
     // Insert entries until safe_insert returns false
     int count = 0;
     for (int i = 0; ; ++i) {
-        // Check if we have room before allocating the value
-        if (res.poisoned() || res.bytes_remaining() <= 768) {  // 256 for string + 512 margin
+        // Conservative minimum to ensure safe string construction
+        // Accounts for: string prefix, string buffer, map node overhead, alignment padding
+        constexpr std::size_t MIN_REQUIRED = 1024;
+        
+        if (res.poisoned() || res.bytes_remaining() <= MIN_REQUIRED) {
             break;
         }
         
         // Now safe to construct the value
         string value(&res);
         value = "value_";
+        
+        // Check for OOM after assignment
+        if (res.poisoned()) {
+            break;  // String assignment failed
+        }
+        
         value.append(std::to_string(i).c_str());
+        
+        // Check for OOM after append
+        if (res.poisoned()) {
+            break;  // String append failed
+        }
 
         if (!safe_insert(entries, res, i, value)) {
             break;  // Can't fit more entries

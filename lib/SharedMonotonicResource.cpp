@@ -12,6 +12,25 @@ SharedMonotonicResource::~SharedMonotonicResource() {
     }
 }
 
+bool SharedMonotonicResource::attach(void* buf, std::size_t capacity) noexcept {
+    if (buf_ != nullptr) {
+        // Already initialized
+        return false;
+    }
+    
+    if (buf == nullptr || capacity == 0) {
+        return false;
+    }
+    
+    buf_      = static_cast<char*>(buf);
+    capacity_ = capacity;
+    used_     = 0;
+    poisoned_ = false;
+    scratch_used_ = false;
+    
+    return true;
+}
+
 bool SharedMonotonicResource::create(std::size_t capacity,
                                      SharedMonotonicResource& out) noexcept {
     // Clear the output object first
@@ -19,6 +38,7 @@ bool SharedMonotonicResource::create(std::size_t capacity,
     out.capacity_ = 0;
     out.used_     = 0;
     out.poisoned_ = false;
+    out.scratch_used_ = false;
 
     // Use mmap with MAP_SHARED|MAP_ANONYMOUS for shared memory
     void* ptr = ::mmap(nullptr, capacity, PROT_READ | PROT_WRITE,
@@ -32,6 +52,7 @@ bool SharedMonotonicResource::create(std::size_t capacity,
     out.capacity_ = capacity;
     out.used_     = 0;
     out.poisoned_ = false;
+    out.scratch_used_ = false;
 
     return true;
 }
@@ -68,6 +89,12 @@ void* SharedMonotonicResource::try_allocate(std::size_t bytes,
 
     // Calculate the new used size
     std::size_t offset = static_cast<char*>(ptr) - buf_;
+    
+    // Check for integer overflow before advancing
+    if (offset > capacity_ || bytes > capacity_ - offset) {
+        return nullptr;  // Would overflow; don't set poisoned_
+    }
+    
     std::size_t new_used = offset + bytes;
 
     // Actually advance
@@ -91,6 +118,7 @@ bool SharedMonotonicResource::can_fit(std::size_t bytes,
 void SharedMonotonicResource::reset() noexcept {
     used_     = 0;
     poisoned_ = false;
+    scratch_used_ = false;  // Allow scratch buffer to be used again after reset
     // Don't munmap or deallocate; just rewind the pointer
 }
 
@@ -98,6 +126,7 @@ void* SharedMonotonicResource::do_allocate(std::size_t bytes,
                                            std::size_t alignment) {
     if (buf_ == nullptr) {
         poisoned_ = true;
+        scratch_used_ = true;
         return static_cast<void*>(scratch_);
     }
 
@@ -106,13 +135,31 @@ void* SharedMonotonicResource::do_allocate(std::size_t bytes,
     std::size_t space = bytes_remaining();
 
     if (std::align(alignment, bytes, ptr, space) == nullptr) {
-        // OOM: set poison flag and return scratch buffer
+        // OOM: set poison flag
         poisoned_ = true;
-        return static_cast<void*>(scratch_);
+        // Return scratch buffer only if it hasn't been used yet
+        if (!scratch_used_) {
+            scratch_used_ = true;
+            return static_cast<void*>(scratch_);
+        }
+        // Scratch buffer already used; return nullptr or scratch anyway
+        // (container tries to handle nullptr gracefully if possible)
+        return nullptr;
     }
 
     // Calculate the new used size
     std::size_t offset = static_cast<char*>(ptr) - buf_;
+    
+    // Check for integer overflow before advancing
+    if (offset > capacity_ || bytes > capacity_ - offset) {
+        poisoned_ = true;
+        if (!scratch_used_) {
+            scratch_used_ = true;
+            return static_cast<void*>(scratch_);
+        }
+        return nullptr;
+    }
+    
     std::size_t new_used = offset + bytes;
 
     // Advance the bump pointer

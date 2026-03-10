@@ -4,6 +4,7 @@
 #include "shared_model.hpp"
 #include "pmr_types.hpp"
 #include <memory_resource>
+#include <cstdint>
 
 /**
  * Concrete instantiation of application model using PMR allocators
@@ -21,7 +22,6 @@ using EventData = map<std::uint64_t, Event>;
 // Calibration parameters within a segment
 using ParameterMap = map<Id8, CalibrationParameter>;
 
-// Calibration segment structure (keyed by segment ID)  
 struct CalibrationSegmentData {
     Id8 id;
     ParameterMap parameters;
@@ -57,20 +57,40 @@ using CalibrationSegmentMap = map<Id8, CalibrationSegmentData>;
 struct ApplicationData {
     SharedMemoryLayout header;
     Id8 app_id;
+    volatile std::uint32_t ready_flag = 0;  // Producer sets to 1 when data ready, consumer reads
+    std::uint8_t padding[3];  // Align to 8 bytes
     CalibrationSegmentMap calibration_segments;
     EventData events;
     
     // Default constructor with default PMR allocator
     ApplicationData() noexcept 
         : app_id(0), 
+          ready_flag(0),
           calibration_segments(std::pmr::get_default_resource()), 
-          events(std::pmr::get_default_resource()) {}
+          events(std::pmr::get_default_resource()) {
+        // Initialize header fields to valid defaults
+        header.magic = SharedMemoryLayout::MAGIC;
+        header.version = SharedMemoryLayout::VERSION;
+        header.app_id = 0;
+        header.created_time_us = 0;
+        header.used_bytes = 0;
+        header.total_bytes = 0;
+        header.poisoned = false;
+    }
     
     explicit ApplicationData(Id8 id, memory_resource* res) noexcept
         : app_id(id), 
+          ready_flag(0),
           calibration_segments(res), 
           events(res) {
+        // Initialize header fields with provided app_id
+        header.magic = SharedMemoryLayout::MAGIC;
+        header.version = SharedMemoryLayout::VERSION;
         header.app_id = id;
+        header.created_time_us = 0;  // Will be set by producer after creation
+        header.used_bytes = 0;
+        header.total_bytes = 0;
+        header.poisoned = false;
     }
 };
 

@@ -5,17 +5,28 @@
 #include <thread>
 #include <cstring>
 #include <cstdlib>
+#include <sys/mman.h>
+#include <sys/stat.h>
+#include <fcntl.h>
+#include <unistd.h>
 
 /**
  * Producer Application
  * 
- * Creates a shared memory region and populates it with:
+ * Creates a named shared memory region using shm_open() and populates it with:
  * - Application metadata
  * - Calibration segments and parameters
  * - Events with measurements
  * 
- * Usage: producer <app_id> [shared_memory_path]
+ * The shared memory name is /shm_pmr_app_<app_id>
+ * 
+ * Usage: producer <app_id> [capacity_kb]
  */
+
+// Name of the shared memory region
+std::string get_shm_name(int app_id) {
+    return std::string("/shm_pmr_app_") + std::to_string(app_id);
+}
 
 int main(int argc, char* argv[]) {
     if (argc < 2) {
@@ -25,27 +36,78 @@ int main(int argc, char* argv[]) {
         return 1;
     }
 
-    // Parse arguments
-    int app_id = std::atoi(argv[1]);
-    if (app_id < 0 || app_id > 255) {
+    // Parse arguments safely
+    char* endptr = nullptr;
+    long app_id_tmp = std::strtol(argv[1], &endptr, 10);
+    if (*endptr != '\0' || app_id_tmp < 0 || app_id_tmp > 255) {
         std::cerr << "Error: app_id must be 0-255\n";
         return 1;
     }
+    int app_id = static_cast<int>(app_id_tmp);
 
-    std::size_t capacity = (argc > 2) ? std::atoi(argv[2]) * 1024 : 256 * 1024;
+    std::size_t capacity = 256 * 1024;  // Default: 256 KB
+    if (argc > 2) {
+        endptr = nullptr;
+        long capacity_kb_tmp = std::strtol(argv[2], &endptr, 10);
+        if (*endptr != '\0' || capacity_kb_tmp <= 0 || capacity_kb_tmp > 1000000) {
+            std::cerr << "Error: capacity_kb must be 1-1000000\n";
+            return 1;
+        }
+        capacity = static_cast<std::size_t>(capacity_kb_tmp) * 1024;
+    }
     
     std::cout << "[Producer] Starting with app_id=" << app_id 
               << ", capacity=" << capacity / 1024 << " KB\n";
 
-    // Create shared memory resource
-    SharedMonotonicResource res;
-    if (!SharedMonotonicResource::create(capacity, res)) {
-        std::cerr << "Error: Failed to create shared memory\n";
+    // Get shared memory name
+    std::string shm_name = get_shm_name(app_id);
+    std::cout << "[Producer] Using shared memory name: " << shm_name << "\n";
+
+    // Clean up any existing shared memory region (from previous run)
+    shm_unlink(shm_name.c_str());  // Ignore error if doesn't exist
+    
+    // Create named shared memory region
+    int shm_fd = shm_open(shm_name.c_str(), O_CREAT | O_RDWR, 0666);
+    if (shm_fd < 0) {
+        std::cerr << "Error: Failed to create shared memory (" << shm_name << ")\n";
+        perror("shm_open");
         return 1;
     }
 
-    std::cout << "[Producer] Shared memory created at " 
-              << res.base() << "\n";
+    // Expand the shared memory to the desired capacity
+    if (ftruncate(shm_fd, static_cast<off_t>(capacity)) < 0) {
+        std::cerr << "Error: Failed to resize shared memory\n";
+        perror("ftruncate");
+        shm_unlink(shm_name.c_str());
+        close(shm_fd);
+        return 1;
+    }
+
+    // Map the shared memory into our address space
+    void* shm_ptr = mmap(nullptr, capacity, PROT_READ | PROT_WRITE,
+                         MAP_SHARED, shm_fd, 0);
+    if (shm_ptr == MAP_FAILED) {
+        std::cerr << "Error: Failed to map shared memory\n";
+        perror("mmap");
+        shm_unlink(shm_name.c_str());
+        close(shm_fd);
+        return 1;
+    }
+
+    std::cout << "[Producer] Shared memory created and mapped at " 
+              << shm_ptr << "\n";
+
+    // Wrap the shared memory in SharedMonotonicResource
+    SharedMonotonicResource res;
+    if (!res.attach(shm_ptr, capacity)) {
+        std::cerr << "Error: Failed to initialize resource with shared memory\n";
+        munmap(shm_ptr, capacity);
+        shm_unlink(shm_name.c_str());
+        close(shm_fd);
+        return 1;
+    }
+
+    std::cout << "[Producer] Allocating ApplicationData structure...\n";
 
     // Allocate application data structure
     ApplicationData* app = new (res.try_allocate(sizeof(ApplicationData), alignof(ApplicationData))) 
@@ -98,6 +160,9 @@ int main(int argc, char* argv[]) {
         app->header.used_bytes = res.bytes_used();
         app->header.poisoned = res.poisoned();
 
+        // Signal to consumer that data is ready
+        app->ready_flag = 1;
+
         // Print summary
         std::cout << "\n=== Shared Memory Summary ===\n";
         std::cout << "App ID: " << (int)app->app_id << "\n";
@@ -116,20 +181,29 @@ int main(int argc, char* argv[]) {
                   << app->header.total_bytes << " bytes\n";
         std::cout << "OOM poison flag: " << (app->header.poisoned ? "SET" : "clear") << "\n";
 
-        std::cout << "\n[Producer] Data populated successfully.\n";
-        std::cout << "[Producer] Keeping shared memory alive...\n";
-        std::cout << "[Producer] Press Ctrl+C to exit.\n\n";
+        std::cout << "\n[Producer] Data populated successfully and marked ready.\n";
+        std::cout << "[Producer] Keeping shared memory alive for consumer...\n";
+        std::cout << "[Producer] Shared memory name: " << shm_name << "\n";
+        std::cout << "[Producer] Run consumer separately to read the data.\n";
+        std::cout << "[Producer] Press Ctrl+C to exit and clean up.\n\n";
 
         // Keep the process alive so shared memory remains valid
-        // In a real application, this would be replaced with proper IPC synchronization
+        // Consumer should attach and read while we're alive
         while (true) {
             std::this_thread::sleep_for(std::chrono::seconds(1));
         }
 
     } catch (const std::exception& e) {
         std::cerr << "Error during population: " << e.what() << "\n";
+        munmap(shm_ptr, capacity);
+        shm_unlink(shm_name.c_str());
+        close(shm_fd);
         return 1;
     }
 
+    // Cleanup (rarely reached unless consumer exits first)
+    munmap(shm_ptr, capacity);
+    shm_unlink(shm_name.c_str());
+    close(shm_fd);
     return 0;
 }

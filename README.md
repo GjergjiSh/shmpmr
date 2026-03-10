@@ -1,8 +1,19 @@
 # SharedMonotonicResource — A Shared-Memory PMR Allocator
 
-## Overview
+## Executive Summary (POC Status)
 
-This project implements a `SharedMonotonicResource` — a custom `std::pmr::memory_resource` that backs allocations with an `mmap`-based shared memory region. It is designed to handle out-of-memory conditions deterministically via a **poison flag** and **scratch buffer**, eliminating exceptions entirely. The allocator exposes a clean API including `try_allocate()`, `can_fit()`, `poisoned()`, and `reset()` methods, making it ideal for latency-sensitive and embedded applications where exceptions are undesirable.
+**This is a proof-of-concept**, not production-ready code. It demonstrates:
+- ✅ A custom PMR allocator backed by mmap-shared memory
+- ✅ Deterministic OOM handling via poison flag (no exceptions)
+- ✅ Safe allocation via `try_allocate()` and `can_fit()` pre-flight checks
+- ✅ Inter-process data sharing via named shared memory (shm_open)
+
+**Known limitations** (acceptable for POC, must fix before scale):
+- ❌ Not thread-safe; callers must synchronize across processes
+- ❌ Scratch buffer reuse prevented (design limitation documented below)
+- ❌ Objects with destructors not supported (POD-only)
+- ⚠️  Raw pointers in PMR containers are address-space specific
+
 
 ## Prerequisites
 
@@ -66,7 +77,49 @@ The `can_fit()` method performs a **dry-run alignment check** without advancing 
 - Transient data structures
 - High-throughput scenarios where bulk resets are cheaper than selective frees
 
-### Cross-Process Extension (Future)
+---
+
+## Limitations & Known Debt
+
+### Thread Safety
+- ❌ **Not thread-safe** across processes or threads without external synchronization
+- The `can_fit() + try_allocate()` sequence is not atomic
+- Multi-threaded access requires the caller to add mutex/semaphore protection
+- For true inter-process safety, add `pthread_mutex` with `PTHREAD_PROCESS_SHARED` attribute
+
+### Scratch Buffer Design
+- One-time emergency fallback: the 256-byte scratch buffer is returned **once** on OOM
+- Subsequent OOMs after scratch is used return `nullptr` (no re-entry)
+- This is by design to prevent silent data loss from buffer reuse
+- Callers **must check `poisoned()`immediately after operations** to catch OOM
+- If poison flag is missed, allocations appear to succeed but may be invalid
+
+### Objects with Destructors
+- Only POD (plain old data) types are safe to use
+- Calling `reset()` invalidates all prior allocations without running destructors
+- Using non-POD types (e.g., std::vector, std::string as values) will leak resources
+- Design choice: Monotonic allocators are not suitable for complex object graphs
+
+### Address Space & ASLR
+- Raw pointers in PMR containers are relative to the process address space
+- For true separate-process IPC with ASLR (Address Space Layout Randomization):
+  - Would need offset-based pointers instead of raw pointers
+  - Would require a pointer-indirection layer for all pmr::map lookups
+  - Raw PMR container iteration would break across processes
+- Current implementation works for:
+  - Shared parent/child processes (post-fork)
+  - Same-address-space sharing (manual address pinning, not recommended)
+
+### Cross-Process Extension (Future Work)
+The use of `shm_open()` and `MAP_SHARED` establishes the foundation for cross-process sharing. Real implementation would require:
+- Offset-based pointers (instead of raw ptrs) in all containers
+- Process-safe synchronization (futex, named semaphore, or message passing)
+- Version/epoch counters for safe multi-version concurrency
+- Detailed review and testing under ASLR
+
+---
+
+## Cross-Extension (Future
 
 The use of `MAP_SHARED | MAP_ANONYMOUS` establishes the foundation for **cross-process shared memory**. Future versions may extend this via:
 - **`shm_open()`** and **`ftruncate()`** for true named shared memory segments
@@ -81,13 +134,32 @@ This design already supports these extensions without API changes.
 shm_pmr/
 ├── CMakeLists.txt             # Root: C++17, adds lib/ and app/ subdirs
 ├── README.md                  # This file
+├── POC_READINESS.md           # Comprehensive POC status report (READ THIS FIRST)
 ├── lib/
 │   ├── CMakeLists.txt         # Builds static library shm_pmr
 │   ├── SharedMonotonicResource.hpp
-│   └── SharedMonotonicResource.cpp
-└── app/
-    ├── CMakeLists.txt         # Builds executable shm_pmr_demo
-    └── main.cpp               # Demo: creates resource, inserts into pmr::map
+│   ├── SharedMonotonicResource.cpp
+│   ├── pmr_types.hpp          # PMR type aliases
+│   ├── shared_model.hpp       # Application data model
+│   └── shared_app_ipc.hpp     # IPC types and synchronization
+├── app/
+│   ├── CMakeLists.txt         # Builds executable shm_pmr_demo
+│   └── main.cpp               # Demo: creates PMR map, inserts entries
+├── ipc/
+│   ├── CMakeLists.txt
+│   ├── producer.cpp           # Creates named shared memory, populates data
+│   ├── consumer.cpp           # Attaches to shared memory, reads data
+│   └── README.md              # IPC-specific documentation
+├── test/
+│   ├── CMakeLists.txt
+│   └── test_shared_monotonic_resource.cpp  # 17 unit tests
+└── scripts/
+    ├── build_lib.sh
+    ├── build_app.sh
+    ├── build_tests.sh
+    ├── build_ipc.sh
+    ├── build_all.sh
+    └── clean.sh
 ```
 
 ## API Summary

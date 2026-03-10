@@ -18,7 +18,17 @@ public:
     SharedMonotonicResource& operator=(const SharedMonotonicResource&) = delete;
 
     /**
-     * Factory method — allocates mmap-backed shared memory.
+     * Initialize with an existing buffer (for named shared memory scenarios).
+     * The caller remains responsible for unmapping/closing the buffer.
+     * @param buf      Pointer to existing buffer
+     * @param capacity Size of buffer
+     * @return         true on success, false if already initialized
+     */
+    [[nodiscard]]
+    bool attach(void* buf, std::size_t capacity) noexcept;
+
+    /**
+     * Factory method — allocates mmap-backed shared memory via MAP_SHARED | MAP_ANONYMOUS.
      * @param capacity   Size in bytes to allocate
      * @param out        Reference to object to initialize
      * @return           true on success, false on mmap failure (never throws)
@@ -91,9 +101,14 @@ private:
     std::size_t capacity_ = 0;
     std::size_t used_     = 0;
     bool        poisoned_ = false;
+    bool        scratch_used_ = false;  // Prevents scratch buffer reuse on repeated OOM
 
-    // Overflow scratch buffer — returned on OOM instead of throwing.
+    // Overflow scratch buffer — returned once on OOM instead of throwing.
     // Sized for the largest rb-tree node overhead on any supported platform.
+    // WARNING: If returned and then another OOM occurs, subsequent allocations
+    // will fail (poisoned_ is set but no pointer returned) until reset() is called.
+    // This is by design: scratch buffer is a one-time emergency escape hatch,
+    // not a fallback for repeated OOM. Callers must check poisoned() immediately.
     alignas(std::max_align_t) char scratch_[256] = {};
 };
 
