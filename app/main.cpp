@@ -3,15 +3,22 @@
 #include <iostream>
 #include <cassert>
 
-// Constant estimate for map node size with rb-tree overhead
-constexpr std::size_t NODE_EST = sizeof(int) + sizeof(string) + 5 * sizeof(void*) + 64;
+#include "SharedMonotonicResource.hpp"
+#include "pmr_types.hpp"
+#include <iostream>
+#include <cassert>
 
 /**
  * Safe insertion template: checks if allocation would fit before attempting.
+ * Validates that we have sufficient space for:
+ * - The string value (with alignment)
+ * - The RB-tree map node structure
+ * - A conservative safety margin for internal operations
+ * 
  * @param map    The map to insert into
  * @param res    The SharedMonotonicResource backing the allocator
  * @param key    The key to insert
- * @param value  The value to insert
+ * @param value  The value to insert (must be pre-validated by caller)
  * @return       true if insertion succeeded, false if it would not fit
  */
 template<typename K, typename V>
@@ -19,18 +26,16 @@ bool safe_insert(map<K, V>& map,
                  SharedMonotonicResource& res,
                  const K& key,
                  const V& value) noexcept {
-    // Pre-flight check: will the node fit?
-    if (!res.can_fit(NODE_EST)) {
+    // Conservative safety margin for RB-tree rebalancing and allocator overhead
+    // Accounts for: node structure, string metadata, alignment padding
+    constexpr std::size_t SAFETY_MARGIN = 512;
+    
+    if (res.poisoned() || res.bytes_remaining() <= SAFETY_MARGIN) {
         return false;
     }
 
     // Attempt insertion
     auto [it, inserted] = map.emplace(key, value);
-
-    // Last-resort guard: if poisoned, something went wrong
-    if (res.poisoned()) {
-        return false;  // OOM fallback happened despite pre-flight check
-    }
 
     return inserted;
 }
@@ -45,17 +50,19 @@ int main() noexcept {
         return 1;
     }
 
-    // Create the memory resource allocator and map
-    monotonic_buffer_resource pmr_res(
-        res.base(), res.bytes_remaining(), &res);
-
-    map<int, string> entries(&pmr_res);
+    // Use the SharedMonotonicResource directly as the allocator
+    map<int, string> entries(&res);
 
     // Insert entries until safe_insert returns false
     int count = 0;
     for (int i = 0; ; ++i) {
-        // Build the value string: "value_N"
-        string value(&pmr_res);
+        // Check if we have room before allocating the value
+        if (res.poisoned() || res.bytes_remaining() <= 768) {  // 256 for string + 512 margin
+            break;
+        }
+        
+        // Now safe to construct the value
+        string value(&res);
         value = "value_";
         value.append(std::to_string(i).c_str());
 
