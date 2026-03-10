@@ -1,23 +1,21 @@
 #include "SharedMonotonicResource.hpp"
-#include <memory_resource>
-#include <map>
-#include <string>
+#include "pmr_types.hpp"
 #include <iostream>
 #include <cassert>
 
-// Constant estimate for std::pmr::map node size with rb-tree overhead
-constexpr std::size_t NODE_EST = sizeof(int) + sizeof(std::pmr::string) + 5 * sizeof(void*) + 64;
+// Constant estimate for map node size with rb-tree overhead
+constexpr std::size_t NODE_EST = sizeof(int) + sizeof(string) + 5 * sizeof(void*) + 64;
 
 /**
  * Safe insertion template: checks if allocation would fit before attempting.
- * @param map    The pmr::map to insert into
+ * @param map    The map to insert into
  * @param res    The SharedMonotonicResource backing the allocator
  * @param key    The key to insert
  * @param value  The value to insert
  * @return       true if insertion succeeded, false if it would not fit
  */
 template<typename K, typename V>
-bool safe_insert(std::pmr::map<K, V>& map,
+bool safe_insert(map<K, V>& map,
                  SharedMonotonicResource& res,
                  const K& key,
                  const V& value) noexcept {
@@ -47,17 +45,17 @@ int main() noexcept {
         return 1;
     }
 
-    // Create the pmr allocator and map
-    std::pmr::monotonic_buffer_resource pmr_res(
+    // Create the memory resource allocator and map
+    monotonic_buffer_resource pmr_res(
         res.base(), res.bytes_remaining(), &res);
 
-    std::pmr::map<int, std::pmr::string> entries(&pmr_res);
+    map<int, string> entries(&pmr_res);
 
     // Insert entries until safe_insert returns false
     int count = 0;
     for (int i = 0; ; ++i) {
         // Build the value string: "value_N"
-        std::pmr::string value(&pmr_res);
+        string value(&pmr_res);
         value = "value_";
         value.append(std::to_string(i).c_str());
 
